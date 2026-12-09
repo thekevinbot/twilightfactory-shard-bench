@@ -1,0 +1,255 @@
+import * as gh from 'twilight-gh';
+import { askedKevin } from './agent-owner.js';
+import { processAlive } from './agent-requests.js';
+import { agentTable } from './agent-table.js';
+import { agentIssues, branchIssue, commitsAhead } from './agent-worktree.js';
+import { loadConfig } from './config.js';
+import { type Input, type MainState, readState } from './current-state.js';
+import { mainLabel, warnings } from './main-label.js';
+import { githubRepo } from './github-repo.js';
+import { type IssueMarks, issueState, noMarks, stateIcon } from './issue-marks.js';
+import { pausedLine } from './rate-limit.js';
+import { isDue, releaseTag } from './release.js';
+import { appConfigFile, githubToken } from './token.js';
+import { behindOrigin } from './worktrees.js';
+import { type IssueStatus, listedIssue, paneIssues, type TfNote, tfNotes } from './pane-issues.js';
+import { type Refusal, refusalsOf } from './refusals.js';
+export type { Refusal } from './refusals.js';
+
+const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+const signIn = () =>
+  githubToken(({ userCode, verificationUri }) => {
+    process.stderr.write(`sign in to GitHub: enter ${userCode} at ${verificationUri}\n`);
+  });
+
+// The mod gives up on a read after 30s, so a stalled answer gets 8s before it is asked again (#836), and all of a
+// command's requests together get 20s, leaving the rest for startup, sign-in and git (#838).
+const STALL_MS = 8000;
+const BUDGET_MS = 20_000;
+
+export const signedIn = async (cwd: string) => ({
+  github: gh.client(await signIn(), {}, { paced: false, timeout: STALL_MS, budget: BUDGET_MS }),
+  repo: await githubRepo(cwd),
+});
+
+type GitHub = ReturnType<typeof gh.client>;
+
+// Only tf's loop reads the state, with its own client (#1158, #1159).
+export interface SignedIn {
+  github: GitHub;
+  repo: string;
+  main?: Input;
+}
+
+const asked = (github: GitHub, repo: string, number: number) => gh.issueComments(github, repo, number).then(askedKevin, () => false);
+
+// The marks tf's own pane gets from its loop, read from GitHub and the agents' worktrees. tf asks Kevin in a comment
+// on a stopped agent's issue, so those read the same as in tf (#580).
+// Also each issue's open pull requests, for its note.
+const issueMarks = async (github: GitHub, repo: string, cwd: string) => {
+  const marks: IssueMarks = noMarks();
+  const closers = new Map<number, number[]>();
+  const [open, stateFiles, worktrees] = await Promise.all([
+    gh.openPullRequests(github, repo).catch(() => []),
+    agentTable(cwd)
+      .then(({ rows }) => rows())
+      .catch(() => []),
+    agentIssues(cwd).catch(() => []),
+  ]);
+  // A worktree whose agent never wrote a state file still has an issue tf may have asked about.
+  const agents = new Map(stateFiles.filter(({ kind }) => kind === 'agent').map(row => [branchIssue(row.worktree), row]));
+  const refusals = refusalsOf(stateFiles);
+  // Who closes what comes from a read of its own: the details query is keyed by the open list, so a held client finds
+  // none once that list changes past the loop's last build (#1640).
+  for (const pr of open) {
+    for (const issue of pr.closes) {
+      marks.inReview.add(issue);
+      closers.set(issue, [...(closers.get(issue) ?? []), pr.number]);
+    }
+  }
+  const drafts = new Set(open.filter(({ draft }) => draft).map(({ number }) => number));
+  const details = await gh
+    .pullRequestDetails(
+      github,
+      repo,
+      open.map(({ number }) => number),
+    )
+    .catch(() => []);
+  for (const pr of details) {
+    for (const issue of pr.closes) {
+      // A draft's conflicts are never shown.
+      if (pr.conflicted && !drafts.has(pr.number)) {
+        marks.conflicted.add(issue);
+      }
+      if (gh.isStuck(pr)) {
+        marks.stuck.add(issue);
+      }
+    }
+  }
+  await Promise.all(
+    worktrees.map(async ({ issue: number, dir }) => {
+      const row = agents.get(number);
+      // The mod keeps the pid only while the subagent runs (#906).
+      if (row?.state === 'working' && processAlive(row.pid ?? undefined)) {
+        marks.working.add(number);
+      } else if (row?.state === 'complete' && !marks.inReview.has(number) && (await commitsAhead(dir)) > 0) {
+        marks.delivering.add(number);
+      } else if (await asked(github, repo, number)) {
+        marks.asking.add(number);
+      }
+    }),
+  );
+  return { marks, closers, refusals };
+};
+
+// Only a running tests run costs the extra read, and a failed read leaves the state without progress.
+const withProgress = async (github: GitHub, repo: string, run: gh.Run | null, main: MainState): Promise<MainState> => {
+  if (!run || run.status === 'completed') {
+    return main;
+  }
+  const progress = await gh.testsProgress(github, repo, run.headSha).catch(() => undefined);
+  return progress ? { ...main, progress } : main;
+};
+
+// tf's pane notes what its loop did as it happens and keeps that in memory. A screen that isn't tf's own reads the
+// same from tf's newest marked comment on the issue or on an open pull request that closes it.
+const latestNote = (notes: TfNote[], shown: number, closers: number[]) =>
+  notes
+    .filter(({ number }) => number === shown || closers.includes(number))
+    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
+    .map(({ number, text }) => (number === shown ? text : `#${number} ${text}`))
+    .at(0);
+
+// The release button's question names what a release would cut; a failed check leaves it quiet, as tf's own pane does.
+const release = async (github: GitHub, repo: string, main: Input | undefined, trains: boolean) => {
+  const candidate = await gh
+    .releaseCandidate(github, repo, main && (() => main('main.completed_run')), main && (() => main('main.head')), trains)
+    .catch(() => null);
+  if (!isDue(candidate)) {
+    return { due: false };
+  }
+  const since = candidate.since === null ? 'first release' : `${candidate.since.commits} commits since ${candidate.since.tag}`;
+  return { due: true, sha: candidate.sha, tag: releaseTag(candidate.sha), since };
+};
+
+// What tf derives on a refresh, read once and changed by nothing: for a screen that isn't tf's own.
+// A rate limit shows as tf's own pause line in place of main's state.
+export const snapshot = async (cwd: string, { github, repo, main }: SignedIn) => {
+  const config = await loadConfig(cwd);
+  const { warning } = config;
+  const trains = config.merge === 'train';
+  try {
+    const [state, issues, { marks, closers, refusals }, due, notes, behind] = await Promise.all([
+      readState(github, repo, main, trains).then(({ run, ...read }) => withProgress(github, repo, run, read)),
+      paneIssues(github, repo).catch((error: unknown) => ({ error: message(error) })),
+      issueMarks(github, repo, cwd),
+      release(github, repo, main, trains),
+      tfNotes(github, repo).catch(() => []),
+      behindOrigin(cwd),
+    ]);
+    const shared = {
+      repo,
+      main: { ...state, ...mainLabel(state) },
+      warning,
+      behind,
+      warnings: warnings(behind, warning),
+      release: due,
+    };
+    if ('error' in issues) {
+      return { ...shared, issues: [], issuesError: issues.error };
+    }
+    const note = (shown: number) => latestNote(notes, shown, closers.get(shown) ?? []);
+    // The open pull requests that close each issue, so the mod offers no agent where tf's pull-request machine starts them (#938).
+    const row = (listed: IssueStatus): IssueStatus & { pullRequests: number[]; asking?: true; refusal?: Refusal } =>
+      Object.assign(listed, {
+        pullRequests: closers.get(listed.number) ?? [],
+        icon: stateIcon(listed, marks),
+        status: issueState(listed, marks),
+        note: note(listed.number),
+        ...(refusals.has(listed.number) ? { refusal: refusals.get(listed.number) } : {}),
+        ...(listed.state === 'open' && marks.asking.has(listed.number) ? { asking: true as const } : {}),
+        ...(listed.subIssues ? { subIssues: listed.subIssues.map(row) } : {}),
+      });
+    return { ...shared, issues: issues.map(row) };
+  } catch (error) {
+    if (gh.isRateLimit(error)) {
+      return { repo, warning, warnings: warnings(undefined, warning), issues: [], error: pausedLine(error) };
+    }
+    throw error;
+  }
+};
+
+// Dispatched like tf's own runs, so the state machine sees an ordinary run.
+export const dispatch = async (cwd: string, kind: gh.Kind) => {
+  const token = await signIn();
+  const app = await gh.readAppConfig(appConfigFile());
+  await gh.startRun(gh.dispatchClient(token, app), await githubRepo(cwd), kind);
+};
+
+// Without its own read held, the issue's row in a list the loop read stands in, with the comments the loop read.
+const listedDetail = async (github: GitHub, repo: string, number: number): Promise<gh.IssueDetail> => {
+  const [listed, comments] = await Promise.all([listedIssue(github, repo, number), gh.authoredIssueComments(github, repo, number).catch(() => [])]);
+  if (!listed) {
+    throw new Error(`#${number} is not in what tf's loop has read`);
+  }
+  return {
+    number,
+    title: listed.title,
+    url: listed.html_url,
+    state: listed.state === 'closed' ? 'closed' : 'open',
+    stateReason: listed.state_reason ?? undefined,
+    author: listed.user?.login ?? '',
+    labels: listed.labels.map(label => (typeof label === 'string' ? label : (label.name ?? ''))).filter(Boolean),
+    body: listed.body ?? '',
+    comments,
+  };
+};
+
+// One issue with its body, its comments and the newest pull request that closes it, for a screen that isn't tf's own
+// to drill into. The loop answers it from what its reads hold (#1391).
+export const drillIssue = async ({ github, repo }: SignedIn, number: number) => {
+  const [detail, pullRequest, closing] = await Promise.all([
+    gh.issueDetail(github, repo, number).catch(() => listedDetail(github, repo, number)),
+    gh.issuePullRequest(github, repo, number).catch(() => undefined),
+    gh.issuePullRequests(github, repo, number).catch(() => []),
+  ]);
+  return { ...detail, pullRequest, closingPullRequest: closing[0]?.url };
+};
+
+export const trainsOn = (cwd: string) =>
+  loadConfig(cwd).then(
+    ({ merge }) => merge === 'train',
+    () => false,
+  );
+
+// The release the button offers, cut only while it is still the one offered: main may have moved since.
+export const cutRelease = async (cwd: string, sha: string) => {
+  const { github, repo } = await signedIn(cwd);
+  const candidate = await gh.releaseCandidate(github, repo, undefined, undefined, await trainsOn(cwd));
+  if (!isDue(candidate) || candidate.sha !== sha) {
+    throw new Error(`no release due at ${sha.slice(0, 7)}`);
+  }
+  const tag = releaseTag(sha);
+  return `released ${tag} ${await gh.createRelease(github, repo, tag, sha)}`;
+};
+
+export const section = (title: string, lines: string[]) => (lines.length > 0 ? [`${title}:`, ...lines.map(line => `  ${line}`)] : [`${title}: none`]);
+
+// Everything at once for a status question, as lines for a chat to read.
+export const report = async ({ github, repo, main: inputs }: SignedIn, trains = false) => {
+  const [main, issues, pullRequests, runs] = await Promise.all([
+    readState(github, repo, inputs, trains),
+    gh.openIssues(github, repo),
+    gh.pullRequestSummaries(github, repo),
+    gh.recentRuns(github, repo),
+  ]);
+  const running = main.running ? ` (${main.running} run in progress)` : '';
+  const fixing = main.fixing && main.fixing.length > 0 ? ` (fixing #${main.fixing.join(' #')})` : '';
+  return [
+    `State: ${main.state}${running}${fixing}`,
+    ...section('Open issues', issues.map(gh.issueLine)),
+    ...section('Pull requests', pullRequests.map(gh.pullRequestLine)),
+    ...section(`${gh.WORKFLOW} runs on main`, runs.map(gh.runLine)),
+  ];
+};

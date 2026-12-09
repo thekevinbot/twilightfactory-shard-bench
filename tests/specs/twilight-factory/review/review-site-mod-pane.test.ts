@@ -1,0 +1,192 @@
+/**
+ * The review site draws tf's mod pane in its right column (#2103), part of the epic that makes the site a browser copy
+ * of Claude Code with the pane. The status row and the issue list read tf's snapshot and show what the terminal pane
+ * shows: the same columns, labels, order, colours and epic expansion. The pane sits beside the chat, not inside it,
+ * and the chat keeps its own width (#2122). It reads the loop's /pane, the mod's own snapshot in one read, and shows an
+ * agent at work and a row that just closed as the mod does (#2123).
+ */
+import { type ChildProcess, spawn } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { type Browser, chromium, type Page } from 'playwright-core';
+import { afterAll, beforeAll, expect, onTestFinished, test } from 'vitest';
+
+const WAIT_MS = 15_000;
+
+let browser: Browser;
+beforeAll(async () => {
+  browser = await chromium.launch();
+});
+afterAll(async () => {
+  await browser?.close();
+});
+
+const serve = (cwd: string) => {
+  const child: ChildProcess = spawn(cli[0], [...cli.slice(1), 'review-server'], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+  onTestFinished(() => {
+    child.kill('SIGKILL');
+  });
+  return new Promise<string>((resolve, reject) => {
+    let out = '';
+    child.stdout?.on('data', chunk => {
+      out += String(chunk);
+      if (out.includes('\n')) {
+        resolve(out.split('\n')[0] ?? '');
+      }
+    });
+    child.on('exit', code => reject(new Error(`review-server exited ${code} before printing a URL`)));
+  });
+};
+
+// A snapshot as tf's loop answers /state: main being fixed, a release due, and issues in every shape the list draws.
+const SNAPSHOT = {
+  builtAt: new Date().toISOString(),
+  main: { state: 'STOP', fixing: [7], label: 'fixing #7', tone: 'orange' },
+  release: { due: true },
+  issues: [
+    { number: 5, title: 'Agent at it', state: 'open', status: 'WORKING' },
+    { number: 6, title: 'Nobody yet', state: 'open', status: 'UNCLAIMED' },
+    { number: 8, title: 'Tests failed', state: 'open', status: 'TESTS_FAILED', pullRequests: [13], note: 'tf: tests failed' },
+    {
+      number: 9,
+      title: 'An epic',
+      state: 'open',
+      status: 'WORKING',
+      progress: { done: 1, total: 3 },
+      subIssues: [
+        { number: 10, title: 'In review', state: 'open', status: 'PR', pullRequests: [12] },
+        { number: 11, title: 'Done already', state: 'closed', status: 'MERGED' },
+        { number: 14, title: 'Stuck one', state: 'open', status: 'STUCK', pullRequests: [15] },
+      ],
+    },
+  ],
+};
+
+// The loop is stubbed at the browser, so the page reads exactly these snapshots: each read of /pane answers the next
+// one, and the last one from then on.
+const openSite = async (states: object[] = [SNAPSHOT]) => {
+  const cwd = gitRepo();
+  writeFileSync(path.join(cwd, '.twilightfactory.toml'), `[review.server]\nport = ${45_000 + Math.floor(Math.random() * 5000)}\n`);
+  const url = await serve(cwd);
+  const page: Page = await browser.newPage({ viewport: { width: 1600, height: 900 } });
+  onTestFinished(() => page.close());
+  let reads = 0;
+  await page.route('**/api/pane*', route => {
+    const state = states[Math.min(reads, states.length - 1)];
+    reads += 1;
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ state, settings: {}, agents: [] }) });
+  });
+  await page.route('**/api/issue*', route =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ number: 6, state: 'closed', stateReason: 'not_planned' }) }),
+  );
+  await page.goto(url);
+  return page;
+};
+
+const rowNumbers = (page: Page) => page.locator('.mod-pane .issue-row').evaluateAll(rows => rows.map(row => (row as HTMLElement).dataset.number));
+
+/**
+ * The status row reads main's state with its icon and dot, then release, the robot and settings. It has no review
+ * button: review is the right pane's `review` tab (#2186).
+ */
+test('The review site draws the mod pane status row in its right column', async () => {
+  const page = await openSite();
+  const status = page.locator('section.pane[aria-label="tf"] .mod-pane .status-row');
+  await status.waitFor({ timeout: WAIT_MS });
+  expect(await status.locator('.emoji').textContent()).toBe('🟠');
+  expect(await status.locator('.dot').textContent()).toBe('◯');
+  expect(await status.locator('.dot').getAttribute('class')).toContain('tone-error');
+  expect(await status.locator('.state').textContent()).toBe('fixing #7');
+  expect(await status.locator('button').allInnerTexts()).toEqual(['fixing #7', 'release due', '🤖', '⚙']);
+  expect(await status.locator('button', { hasText: 'release due' }).locator('span').getAttribute('class')).toContain('tone-warning');
+}, 60_000);
+
+/**
+ * The list sorts newest first under an Issue and PR header, with each row's emoji, dot colour, title, note and pull
+ * request. An epic opens to its open sub-issues and a toggle for its closed ones.
+ */
+test('The review site draws the mod pane issue list with its epics', async () => {
+  const page = await openSite();
+  await page.locator('.mod-pane .issue-row[data-number="9"]').waitFor({ timeout: WAIT_MS });
+  expect(await page.locator('.mod-pane .list-header span').allInnerTexts()).toEqual(['Issue', 'PR']);
+  expect(await rowNumbers(page)).toEqual(['9', '8', '6', '5']);
+
+  const row = (number: number) => page.locator(`.mod-pane .issue-row[data-number="${number}"]`);
+  expect(await row(9).locator('.disclosure').textContent()).toBe('▸');
+  expect(await row(9).locator('.title').textContent()).toBe('#9 An epic (1/3)');
+  expect(await row(8).locator('.emoji').textContent()).toBe('❌');
+  expect(await row(8).locator('.dot').getAttribute('class')).toContain('tone-error');
+  expect(await row(8).locator('.note').textContent()).toBe('  tf: tests failed');
+  expect(await row(8).locator('.pr').textContent()).toBe('#13');
+  expect(await row(6).locator('.emoji').textContent()).toBe('');
+  expect(await row(6).locator('.dot').textContent()).toBe('◯');
+  expect(await row(6).locator('.dot').getAttribute('class')).toContain('dim');
+  expect(await row(5).locator('.emoji').textContent()).toBe('🤖');
+
+  await row(9).locator('.disclosure').click();
+  expect(await row(9).locator('.disclosure').textContent()).toBe('▾');
+  expect(await rowNumbers(page)).toEqual(['9', '10', '14', '8', '6', '5']);
+  const toggle = page.locator('.mod-pane .closed-toggle');
+  expect(await toggle.textContent()).toBe('show 1 closed');
+  expect(await row(10).locator('.emoji').textContent()).toBe('🏷️');
+  expect(await row(10).locator('.dot').getAttribute('class')).toContain('dim');
+  expect(await row(10).locator('.pr').textContent()).toBe('#12');
+  expect(await row(14).locator('.pr').textContent()).toBe('#15 stuck');
+  expect(await row(10).getAttribute('class')).toContain('sub');
+
+  await toggle.click();
+  expect(await page.locator('.mod-pane .closed-toggle').textContent()).toBe('hide 1 closed');
+  expect(await rowNumbers(page)).toEqual(['9', '10', '11', '14', '8', '6', '5']);
+  expect(await row(11).locator('.emoji').textContent()).toBe('✅');
+  expect(await row(11).getAttribute('class')).toContain('dim');
+}, 60_000);
+
+const SPIN = ['◐', '◓', '◑', '◒'];
+
+/**
+ * A row whose agent is at work shows the robot and a dot that spins in the suggestion colour, as the mod's row does
+ * for a live agent (#2123). The loop marks that row as working only while its agent's process lives.
+ */
+test('The review site shows an agent at work on its row with the robot and a spinning dot', async () => {
+  const page = await openSite();
+  const row = page.locator('.mod-pane .issue-row[data-number="5"]');
+  await row.waitFor({ timeout: WAIT_MS });
+  expect(await row.locator('.emoji').textContent()).toBe('🤖');
+  const dot = row.locator('.dot');
+  expect(await dot.getAttribute('class')).toContain('tone-suggestion');
+  const first = (await dot.textContent()) ?? '';
+  expect(SPIN).toContain(first);
+  await expect.poll(() => dot.textContent(), { timeout: WAIT_MS }).not.toBe(first);
+  expect(SPIN).toContain(await dot.textContent());
+  expect(await page.locator('.mod-pane .issue-row[data-number="6"] .dot').textContent()).toBe('◯');
+}, 60_000);
+
+/**
+ * An issue that leaves the open list stays a moment as a closed row, 🚫 when closed without a fix, then goes, as the
+ * mod's pane fades it out (#2123).
+ */
+test('The review site keeps a row that just closed, then drops it', async () => {
+  const gone = { ...SNAPSHOT, issues: SNAPSHOT.issues.filter(({ number }) => number !== 6) };
+  const page = await openSite([SNAPSHOT, gone]);
+  const row = page.locator('.mod-pane .issue-row[data-number="6"]');
+  await row.waitFor({ timeout: WAIT_MS });
+  await expect.poll(() => row.locator('.emoji').textContent(), { timeout: WAIT_MS }).toBe('🚫');
+  expect(await row.getAttribute('class')).toContain('fading');
+  expect(await rowNumbers(page)).toEqual(['9', '8', '6', '5']);
+  await expect.poll(() => rowNumbers(page), { timeout: 20_000 }).toEqual(['9', '8', '5']);
+}, 60_000);
+
+/**
+ * Claude Code's chat sits on the left and tf's pane on the right, beside it (#2122). The status row and list draw in
+ * the right column, so the chat holds none of them and goes back to its own 24rem width.
+ */
+test('The review site draws the mod pane beside the chat, not inside it', async () => {
+  const page = await openSite();
+  await page.locator('section.pane[aria-label="tf"] .mod-pane .issue-row[data-number="9"]').waitFor({ timeout: WAIT_MS });
+  expect(await page.locator('.chat .mod-pane').count()).toBe(0);
+  const widths = await page.evaluate(() => ({
+    chat: (document.querySelector('.chat') as HTMLElement).getBoundingClientRect().width,
+    rem: Number.parseFloat(getComputedStyle(document.documentElement).fontSize),
+  }));
+  expect(widths.chat).toBe(24 * widths.rem);
+}, 60_000);

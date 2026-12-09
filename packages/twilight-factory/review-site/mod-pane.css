@@ -1,0 +1,253 @@
+@layer review {
+  /* The terminal pane's cells: disclosure 2, emoji 3, dot 2 (mod/hooks/columns.tsx). Colours follow Claude Code's dark theme. */
+  .mod-pane {
+    --cell: 1ch;
+    margin-block-end: 1rem;
+    font: 0.82rem / 1.5 var(--mono);
+    white-space: pre;
+  }
+
+  .mod-pane button.plain {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 2px;
+    background: none;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .mod-pane button.plain:focus-visible {
+    outline: 1px solid var(--muted);
+  }
+
+  .mod-pane .disclosure,
+  .mod-pane .emoji,
+  .mod-pane .dot {
+    display: inline-block;
+    flex: none;
+    overflow: hidden;
+  }
+
+  .mod-pane .disclosure {
+    inline-size: calc(2 * var(--cell));
+  }
+
+  .mod-pane .emoji {
+    inline-size: calc(3 * var(--cell));
+  }
+
+  .mod-pane .dot {
+    inline-size: calc(2 * var(--cell));
+  }
+
+  .mod-pane .status-row,
+  .mod-pane .list-header,
+  .mod-pane .issue-row,
+  .mod-pane .toggle-row {
+    display: flex;
+    align-items: baseline;
+    min-inline-size: 0;
+  }
+
+  .mod-pane .state-cell {
+    display: flex;
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .mod-pane .right-cell {
+    display: flex;
+    flex: none;
+    margin-inline-start: auto;
+    padding-inline-start: calc(2 * var(--cell));
+    gap: calc(2 * var(--cell));
+  }
+
+  .mod-pane .rule {
+    margin-block: 0.2rem;
+    border: 0;
+    border-block-start: 1px solid var(--rule);
+  }
+
+  .mod-pane .list-header .issue-header {
+    flex: 1;
+    padding-inline-start: calc(7 * var(--cell));
+  }
+
+  .mod-pane .text {
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .mod-pane .issue-row .pr {
+    flex: none;
+    margin-inline-start: auto;
+    padding-inline-start: var(--cell);
+  }
+
+  .mod-pane .dim {
+    color: var(--muted);
+    opacity: 0.7;
+  }
+
+  .mod-pane .tone-warning {
+    color: rgb(255 193 7);
+    opacity: 1;
+  }
+
+  .mod-pane .tone-error {
+    color: rgb(255 107 128);
+    opacity: 1;
+  }
+
+  .mod-pane .tone-success {
+    color: rgb(78 186 101);
+    opacity: 1;
+  }
+
+  .mod-pane .tone-suggestion {
+    color: rgb(177 185 249);
+    opacity: 1;
+  }
+
+  .mod-pane .issue-row {
+    cursor: pointer;
+  }
+
+  .mod-pane .issue-row:focus-visible {
+    outline: 1px solid var(--muted);
+  }
+
+  .mod-pane .issue-view {
+    white-space: normal;
+  }
+
+  .mod-pane .issue-buttons {
+    display: flex;
+    gap: 1rem;
+  }
+
+  .mod-pane .issue-view h2 {
+    margin-block: 0.75rem 0.25rem;
+    font: 600 0.95rem var(--mono);
+  }
+
+  .mod-pane .issue-view .byline {
+    margin: 0;
+    color: var(--muted);
+  }
+
+  .mod-pane .issue-view .comment {
+    border-block-start: 1px solid var(--rule);
+    margin-block-start: 1rem;
+  }
+
+  .mod-pane .issue-view .comment h3 {
+    margin-block: 0.75rem 0;
+    font: 600 0.85rem var(--mono);
+  }
+
+  .mod-pane button.plain[aria-expanded="true"] {
+    outline: 1px solid rgb(255 181 71);
+  }
+
+  .mod-pane .toast {
+    margin: 0;
+    white-space: normal;
+  }
+
+  .mod-pane .pane-search:not([hidden]) {
+    display: flex;
+    margin-block: 0.3rem;
+  }
+
+  .mod-pane .pane-search label {
+    display: flex;
+    flex: 1;
+    gap: 1ch;
+  }
+
+  .mod-pane .pane-search input {
+    flex: 1;
+    background: none;
+    border: 1px solid var(--rule);
+    color: var(--ink);
+    font: inherit;
+  }
+
+  .mod-pane .run-menu {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .mod-pane .pane-popover {
+    margin-block: 0.3rem;
+    padding-block: 0.4rem;
+    padding-inline: 0.6rem;
+    border: 1px solid var(--rule);
+    border-radius: 6px;
+    white-space: normal;
+  }
+
+  .mod-pane .settings,
+  .mod-pane .scheduled {
+    display: grid;
+    gap: 0.2rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .mod-pane .setting {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+  }
+
+  .mod-pane .setting button,
+  .mod-pane .scheduled-agent {
+    background: none;
+    border: none;
+    color: var(--ink);
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .mod-pane .scheduled-agent {
+    display: flex;
+    justify-content: space-between;
+    gap: 1rem;
+    inline-size: 100%;
+    padding-block: 0.1rem;
+    padding-inline: 0;
+    text-align: start;
+  }
+
+  .mod-pane .scheduled-agent .next {
+    color: var(--muted);
+  }
+}
+
+@layer review {
+  /* The pane's ring: the row or cell its keys act on (#2104). */
+  .mod-pane:focus {
+    outline: none;
+  }
+
+  .mod-pane .ringed {
+    border-radius: 2px;
+    background: rgb(136 136 136 / 22%);
+  }
+
+  .mod-pane .command-bar {
+    margin-block-start: 0.2rem;
+  }
+}

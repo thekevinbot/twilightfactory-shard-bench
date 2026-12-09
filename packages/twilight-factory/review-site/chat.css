@@ -1,0 +1,155 @@
+@layer review {
+  body {
+    --chat: 24rem;
+    display: flex;
+    align-items: flex-start;
+  }
+
+  .pane {
+    flex: 1;
+    min-inline-size: 0;
+  }
+
+  .pane main {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .chat {
+    position: sticky;
+    inset-block-start: 0;
+    display: flex;
+    flex: none;
+    inline-size: var(--chat);
+    block-size: 100vh;
+    background: var(--night);
+  }
+
+  .chat-resize {
+    position: sticky;
+    inset-block-start: 0;
+    flex: none;
+    inline-size: 0.5rem;
+    block-size: 100vh;
+    margin: 0;
+    border: 0;
+    border-inline-start: 1px solid var(--rule);
+    cursor: col-resize;
+    touch-action: none;
+  }
+
+  .chat-resize:hover,
+  body.chat-dragging .chat-resize {
+    background: var(--rule);
+  }
+
+  body.chat-dragging {
+    cursor: col-resize;
+  }
+
+  body.chat-shut .chat,
+  body.pane-shut .pane {
+    display: none;
+  }
+
+  body.pane-shut .chat {
+    flex: 1;
+  }
+
+  .chat-body {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-inline-size: 0;
+    padding-block: 0.6rem 1rem;
+    padding-inline: 1rem;
+  }
+
+  .chat h2 {
+    margin: 0;
+    padding-block: 0.25rem 0.75rem;
+    color: var(--muted);
+    font: 400 0.75rem var(--mono);
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+  }
+
+  .chat-log {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    gap: 0.6rem;
+    overflow-y: auto;
+  }
+
+  .chat-turns {
+    display: flex;
+    flex: none;
+    flex-direction: column;
+    gap: 0.6rem;
+  }
+
+  .message {
+    display: grid;
+    grid-template-columns: 1.5ch minmax(0, 1fr);
+    column-gap: 1ch;
+    margin: 0;
+    padding-block: 0.15rem;
+    font: 0.85rem / 1.5 var(--mono);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .message::before {
+    content: "⏺";
+  }
+
+  .message.user {
+    padding-block: 0.35rem;
+    padding-inline-end: 0.5rem;
+    background: rgb(255 255 255 / 6%);
+    color: var(--muted);
+  }
+
+  .message.user::before {
+    content: ">";
+    text-align: end;
+  }
+
+  .message.error::before,
+  .message.error {
+    color: rgb(255 90 61);
+  }
+
+  .prompt {
+    display: grid;
+    grid-template-columns: 1.5ch minmax(0, 1fr) auto;
+    column-gap: 1ch;
+    align-items: start;
+    margin-block-start: 0.75rem;
+    padding-block: 0.4rem;
+    padding-inline: 0.5rem;
+    border: 1px solid var(--prompt);
+    border-radius: 8px;
+    font: 0.85rem / 1.5 var(--mono);
+  }
+
+  .prompt::before {
+    content: ">";
+    color: var(--ink);
+    text-align: end;
+  }
+
+  .prompt textarea {
+    inline-size: 100%;
+    padding: 0;
+    border: 0;
+    outline: none;
+    background: transparent;
+    color: var(--ink);
+    font: inherit;
+  }
+
+  .prompt button {
+    align-self: end;
+  }
+}

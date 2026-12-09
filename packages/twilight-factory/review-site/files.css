@@ -1,0 +1,30 @@
+@layer review {
+  body:has(#workbench) {
+    block-size: 100vh;
+    overflow: hidden;
+  }
+
+  .pane:has(#workbench) {
+    display: flex;
+    flex-direction: column;
+    block-size: 100vh;
+  }
+
+  #workbench {
+    display: block;
+    flex: 1;
+    min-block-size: 0;
+    max-inline-size: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  /* VS Code lays itself out for the browser's default box model. */
+  #workbench * {
+    box-sizing: content-box;
+  }
+
+  #workbench > .empty {
+    padding-inline: 2rem;
+  }
+}

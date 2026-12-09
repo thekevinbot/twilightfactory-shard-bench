@@ -1,0 +1,212 @@
+import { execFileSync } from 'node:child_process';
+import { chmodSync, createWriteStream, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { expect as expectTerminal } from 'curtaincall';
+import type { TerminalFactory } from 'curtaincall/vitest';
+import { onTestFinished } from 'vitest';
+
+// The version is pinned in package.json; the binary comes in the package for this platform.
+const packageJson = createRequire(import.meta.url).resolve('@anthropic-ai/claude-code/package.json');
+const binary = createRequire(packageJson).resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/claude`);
+
+export const claudeVersion: string = JSON.parse(readFileSync(packageJson, 'utf8')).version;
+
+// Never sent anywhere the proxy doesn't answer. Claude Code asks to approve a key by its last 20 characters.
+const API_KEY = 'sk-ant-spec-00000000000000000000';
+
+// Against Anthropic's own host, Claude Code waits at a blank screen for its managed settings, retrying for
+// about 16s when the fetch fails. Any other host skips that fetch.
+const API_URL = 'https://anthropic.test';
+
+// A config folder of the test's own with first-run setup, the key and the folder's trust already answered,
+// so Claude Code starts at its prompt with no login and no dialog.
+const configDir = (cwd: string) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'tf-claude-config-'));
+  const config = {
+    hasCompletedOnboarding: true,
+    theme: 'dark',
+    customApiKeyResponses: { approved: [API_KEY.slice(-20)], rejected: [] },
+    projects: { [cwd]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } },
+  };
+  writeFileSync(path.join(dir, '.claude.json'), JSON.stringify(config));
+  return dir;
+};
+
+// tf's mod starts tf's loop with systemd-run and reads its journal. A spec must never reach the real ones: the loop would run
+// against GitHub itself. This one appends its arguments to $TF_SYSTEMD_LOG when that is set, one per line,
+// each call ended by an empty line. Its systemctl lists every tf-session unit in that log as running, says the
+// loop started at $TF_LOOP_STARTED (seconds since the epoch) when that is set, and logs a stop, start, reload or environment change as systemd-run does.
+// With $TF_LOOP_LOADED set, the loop's unit exited but stays loaded, so systemd-run refuses its name.
+const STUBS = {
+  'systemd-run':
+    '#!/bin/sh\nif [ -n "$TF_SYSTEMD_LOG" ]; then printf \'%s\\n\' "$@" "" >> "$TF_SYSTEMD_LOG"; fi\ncase "$*" in *--unit=tf-run-*) [ -n "$TF_LOOP_LOADED" ] && echo "Failed to start transient service unit: Unit already loaded" >&2 && exit 1;; esac\nexit 0\n',
+  systemctl:
+    '#!/bin/sh\ncase "$2" in\nshow) [ -n "$TF_LOOP_STARTED" ] && echo "@$TF_LOOP_STARTED"; exit 0;;\nstop|start|daemon-reload|set-environment|unset-environment) [ -n "$TF_SYSTEMD_LOG" ] && printf \'%s\\n\' "$@" "" >> "$TF_SYSTEMD_LOG"; exit 0;;\nesac\nif [ -e "$TF_SYSTEMD_LOG" ]; then sed -n \'s/^--unit=\\(tf-session-.*\\)$/\\1.service loaded active running/p\' "$TF_SYSTEMD_LOG"; fi\n',
+};
+
+export const stubBin = () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'tf-claude-bin-'));
+  for (const [name, script] of Object.entries(STUBS)) {
+    writeFileSync(path.join(dir, name), script);
+    chmodSync(path.join(dir, name), 0o755);
+  }
+  // The mod follows the loop's journal. This one prints $TF_JOURNAL, when set, for the repository's unit, then
+  // waits, as `journalctl -f` does.
+  const journal = path.join(dir, 'journalctl');
+  writeFileSync(journal, '#!/bin/sh\ncase "$*" in *tf-run-*) [ -n "$TF_JOURNAL" ] && cat "$TF_JOURNAL";; esac\nexec sleep 60\n');
+  chmodSync(journal, 0o755);
+  return dir;
+};
+
+// The loop's journal as a pipe the spec writes to line by line, for the stub journalctl's $TF_JOURNAL. The mod reads
+// GitHub only when a line says it changed (#749).
+export const loopJournal = () => {
+  const file = path.join(mkdtempSync(path.join(tmpdir(), 'tf-journal-')), 'journal');
+  execFileSync('mkfifo', [file]);
+  const stream = createWriteStream(file);
+  onTestFinished(() => {
+    stream.end();
+  });
+  // The loop writes `changed:` once it has read the change, so the spec's loop reads GitHub before the mod hears it.
+  const write = (line: string) => {
+    if (/^(?:main|changed): /.test(line)) {
+      githubChanged(file);
+    }
+    return stream.write(`${line}\n`);
+  };
+  // Says GitHub changed, then waits until `reads`, which counts a request each refresh makes, has grown; `times` over.
+  const refreshes = async (reads: () => number, times: number, tries = 150): Promise<void> => {
+    if (times === 0) {
+      return;
+    }
+    const seen = reads();
+    write('changed: issues');
+    await answered(() => reads() > seen, tries);
+    if (reads() === seen) {
+      throw new Error('the mod did not refresh on a changed line');
+    }
+    return refreshes(reads, times - 1, tries);
+  };
+  return { file, write, refreshes };
+};
+
+// Each clock tick of the mod asks systemd for tf's loop, so with $TF_SYSTEMD_LOG set this counts the ticks.
+export const clockTicks = (log: string) => systemdCalls(log).filter(call => call.some(arg => arg.startsWith('--unit=tf-run-'))).length;
+
+// Every call the stub systemd-run logged, each as its argument list.
+export const systemdCalls = (log: string): string[][] =>
+  existsSync(log)
+    ? readFileSync(log, 'utf8')
+        .split('\n\n')
+        .filter(Boolean)
+        .map(call => call.split('\n'))
+    : [];
+
+interface StartOptions {
+  mod: string;
+  env: Record<string, string>;
+  // A pane a mod opens unasked is seated only in a wide terminal.
+  cols?: number;
+  cwd?: string;
+  // The name Claude Code runs under, as a spare Claude Code keeps warm runs as `claude bg-spare`.
+  argv0?: string;
+  // The name of the process Claude Code runs under, as a background job runs under `claude bg-pty-host`.
+  parent?: string;
+  // How often the spec's loop polls GitHub, in ms, when it must see the fixture change.
+  loopWatch?: string;
+}
+
+const command = (mod: string, argv0?: string, parent?: string) => {
+  if (parent) {
+    return ['bash', '-c', `'exec -a "${parent}" bash -c "${binary} --plugin-dir ${mod}; exit"'`];
+  }
+  if (argv0) {
+    return ['bash', '-c', `'exec -a "${argv0}" ${binary} --plugin-dir ${mod}'`];
+  }
+  return [binary, '--plugin-dir', mod];
+};
+
+// Claude Code drops a click on a Button mounted under 300 ms ago (its mountSettleMs), as meant for what was drawn there
+// before. A Button mounts before it shows, so 300 ms after the spec saw it is always past that.
+export const clickable = (seenAt: number) => sleep(Math.max(0, seenAt + 300 - Date.now()));
+
+const KEY_GAP_MS = 100;
+
+// Two writes in a row can reach Claude Code in one read, and then neither key raises the mod's ui.key hooks: Left and
+// Enter on an epic came through only about half the time. Writes sent closer than KEY_GAP_MS apart are held back to it,
+// as a person's keys arrive; a write with none before it still goes at once.
+const spaced = <Term extends { write: (text: string) => void }>(term: Term) => {
+  const write = term.write.bind(term);
+  let free = 0;
+  term.write = (text: string) => {
+    const now = Date.now();
+    const at = Math.max(now, free);
+    free = at + KEY_GAP_MS;
+    if (at === now) {
+      write(text);
+    } else {
+      setTimeout(() => write(text), at - now);
+    }
+  };
+  return term;
+};
+
+// `env` is the proxy session's, so every request Claude Code makes is answered and logged by the test's proxy. In a
+// repository, a loop of the spec's own answers the mod's `tf state` (#1159).
+export const startClaude = (
+  terminal: TerminalFactory,
+  { mod, env, cols = 120, cwd = mkdtempSync(path.join(tmpdir(), 'tf-claude-cwd-')), argv0, parent, loopWatch }: StartOptions,
+) => {
+  // A runtime folder of its own, so the mod never asks a real tf loop. The stub systemd logs the session's unit, so
+  // the loop lets the mod write as the one session in the repository.
+  const systemd = env.TF_SYSTEMD_LOG ?? path.join(mkdtempSync(path.join(tmpdir(), 'tf-systemd-')), 'argv');
+  const shared = startLoop(cwd, { TF_SYSTEMD_LOG: systemd, ...env, PATH: `${stubBin()}:${env.PATH ?? process.env.PATH}` }, { watch: loopWatch });
+  return spaced(
+    terminal(['env', '-C', cwd, ...command(mod, argv0, parent)].join(' '), {
+      cols,
+      rows: 40,
+      env: { ...shared, CLAUDE_CONFIG_DIR: configDir(cwd), ANTHROPIC_API_KEY: API_KEY, ANTHROPIC_BASE_URL: API_URL },
+    }),
+  );
+};
+
+const answered = async (ready: () => boolean, tries = 150): Promise<void> => {
+  if (tries === 0 || ready()) {
+    return;
+  }
+  await sleep(100);
+  return answered(ready, tries - 1);
+};
+
+interface ReadOnlyOptions {
+  mod: string;
+  fixture: string;
+  cwd?: string;
+  env?: Record<string, string>;
+}
+
+// tf's mod in a Claude Code session that isn't the active one: tf's loop answers that pid 1, an older session in
+// the repository, writes. The loop reads the fixture from its own proxy session, so `log` holds only the mod's requests,
+// and `loopLog(log)` the loop's. `systemd` logs each refresh's start of the loop (clockTicks).
+export const startReadOnly = async (terminal: TerminalFactory, { mod, fixture, cwd = gitRepo(), env = {} }: ReadOnlyOptions) => {
+  const systemd = path.join(mkdtempSync(path.join(tmpdir(), 'tf-systemd-')), 'argv');
+  writeFileSync(systemd, '--user\n--unit=tf-session-thekevinscott-twilightfactory-1\n\n');
+  const shared = { TF_SYSTEMD_LOG: systemd, XDG_RUNTIME_DIR: mkdtempSync(path.join(tmpdir(), 'tf-runtime-')) };
+  const requests = await proxyRequests();
+  const term = startClaude(terminal, { mod, env: { ...proxyEnv(fixture, requests.log), GH_TOKEN: 'gho_mod', ...shared, ...env }, cols: 160, cwd });
+  await expectTerminal(term.getByText('read-only: another session is active')).toBeVisible({ timeout: 20_000 });
+  return { term, cwd, systemd, ...requests };
+};
+
+interface Request {
+  method: string;
+  url: string;
+  body: string;
+}
+
+// A GraphQL query is a POST too; only a mutation writes.
+export const isGithubWrite = ({ method, url, body }: Request) =>
+  url.includes('api.github.com') && method !== 'GET' && !(url.endsWith('/graphql') && !body.includes('mutation'));

@@ -1,0 +1,212 @@
+import * as gh from 'twilight-gh';
+import { closeSuperseded } from './agent-owner.js';
+import { agentIssues } from './agent-worktree.js';
+import { watchCode } from './code-version.js';
+import { type LoopReads, loopAnswers, serveActiveSession } from './active-session.js';
+import { agentPrompt } from './agent-prompt.js';
+import { journalRequests } from './agent-requests.js';
+import { timing } from './config.js';
+import { tfCore } from './core.js';
+import { githubRepo } from './github-repo.js';
+import { PAUSED } from './rate-limit.js';
+import { dispatch, drillIssue, report, snapshot, trainsOn } from './state.js';
+import { closedIssues } from './pane-issues.js';
+import { githubToken } from './token.js';
+import { afterPullRunning } from './worktrees.js';
+
+const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+const HOUR = 60 * 60 * 1000;
+
+// Loaded on the review site's first read, so the loop starts without marked.
+const reviewFiles = () => import('./review-files.js');
+const repoFiles = () => import('./repo-files.js');
+const settingsModule = () => import('./settings.js');
+const scheduledModule = () => import('./scheduled-agents.js');
+
+// The token's rate limit is shared with every agent, so the journal shows what tf's own share goes to (#1114).
+// The loop restarts on every merge, so the counts also print on exit and at the limit, or they'd never print (#1140).
+const logCalls = (when: string, onError: (error: unknown) => void) =>
+  githubToken(() => undefined).then(token => {
+    const { pr, issue, run, graphql, other } = gh.takeCalls(token);
+    process.stdout.write(`github calls: ${when}: pr ${pr}, issue ${issue}, run ${run}, graphql ${graphql}, other ${other}\n`);
+  }, onError);
+
+// Each `changed:` line makes the mod read all of GitHub again in a new process, with no ETags to make it free. So a
+// burst of changes prints one line at once and one when the burst ends, a dozen watches apart at most (#1139).
+const FOLD_WATCHES = 12;
+
+const folded = (cwd: string, write: () => void) => {
+  let every = 0;
+  timing(cwd).then(
+    ({ watch }) => {
+      every = watch * FOLD_WATCHES;
+    },
+    () => undefined,
+  );
+  let waiting: NodeJS.Timeout | undefined;
+  let pending = false;
+  const fire = () => {
+    write();
+    waiting = setTimeout(() => {
+      waiting = undefined;
+      if (pending) {
+        pending = false;
+        fire();
+      }
+    }, every);
+  };
+  return () => {
+    if (waiting) {
+      pending = true;
+      return;
+    }
+    fire();
+  };
+};
+
+// tf's loop with no screen: it prints what a screen would show, each line once until it changes.
+// The Claude Code mod runs the issue agents from the `agent:` lines START_AGENT and STOP_AGENT print (#805).
+export const run = (cwd: string) => {
+  const onError = (error: unknown) => process.stderr.write(`tf: ${message(error)}\n`);
+  const last = new Map<string, string>();
+  const print = (kind: string, text: string | undefined) => {
+    if (last.get(kind) === text) {
+      return;
+    }
+    last.set(kind, text ?? '');
+    if (text !== undefined) {
+      process.stdout.write(`${kind}: ${text}\n`);
+    }
+  };
+  const changedIssues = folded(cwd, () => process.stdout.write('changed: issues\n'));
+  const core = tfCore({
+    cwd,
+    agentRequests: journalRequests(line => process.stdout.write(line)),
+    readState: signedIn => Promise.all([snapshot(cwd, signedIn), closedIssues(signedIn.github, signedIn.repo).catch(() => [])]),
+    screen: {
+      signIn: verification => print('sign in', verification && `enter ${verification.userCode} at ${verification.verificationUri}`),
+      state: (text, running) => {
+        if (text.startsWith(PAUSED) && !last.get('main')?.startsWith(PAUSED)) {
+          void logCalls('at rate limit', onError);
+        }
+        print('main', running ? `${text} (${running} run in progress)` : text);
+      },
+      warn: warning => print('warning', warning),
+      // The pane machine reruns only when GitHub's open issue list changes; the Claude Code mod refreshes on this line (#670).
+      issues: issues => {
+        print('issues', `${issues.length} open`);
+        changedIssues();
+      },
+      fail: text => print('issues', text),
+      notify: text => process.stdout.write(`${text}\n`),
+    },
+    agents: {
+      tend: async (token, repo) => {
+        const found = await agentIssues(cwd).catch((error: unknown) => {
+          onError(error);
+          return [];
+        });
+        await closeSuperseded(
+          gh.client(token, {}, { background: true }),
+          repo,
+          found.map(({ issue }) => issue),
+        ).catch(onError);
+      },
+    },
+  });
+  // The review site's open toast streams; only while a page listens (#2109).
+  const noticeListeners = new Set<(line: string) => void>();
+  const printNotice = (text: string) => {
+    const line = `notice: ${text}`;
+    process.stdout.write(`${line}\n`);
+    for (const listener of noticeListeners) {
+      listener(line);
+    }
+  };
+  const reads: LoopReads = {
+    state: async () => snapshot(cwd, await core.heldGitHub()),
+    status: async () => report(await core.gitHub(), await trainsOn(cwd)),
+    // Sends the issue's own read when the loop holds none, so the view shows its body and comments.
+    issue: async (number: number) => drillIssue(await core.heldGitHub('first'), number),
+    prompt: async (kind: 'issue' | 'pr', number: number) => {
+      const { github, repo } = await core.heldGitHub('first');
+      return { prompt: await agentPrompt(github, repo, kind, number, cwd) };
+    },
+    agentPrompt: async (name: string) => ({ prompt: await (await scheduledModule()).scheduledAgentPrompt(cwd, name) }),
+    settings: {
+      list: async () => (await settingsModule()).listSettings(cwd),
+      set: async (key: string, value: unknown) => {
+        await (await settingsModule()).writeSetting(cwd, key, value);
+        return {};
+      },
+    },
+    agents: async () => (await scheduledModule()).listScheduledAgents(cwd),
+    runAgent: async (name: string) => (await scheduledModule()).requestScheduledRun(cwd, name),
+    test: async (sha: string, args: string[]) => {
+      const [{ testRemotely }, { github, repo }, events] = await Promise.all([import('./test-run.js'), core.gitHub(), core.testEvents()]);
+      return testRemotely({ cwd, github, repo, events }, sha, args);
+    },
+    reviews: {
+      list: async () => (await reviewFiles()).listReviewFiles(cwd),
+      image: async (hash: string, name: string) => (await reviewFiles()).reviewImagePath(cwd, hash, name),
+      mark: async (hash: string) => (await reviewFiles()).markReviewFileReviewed(cwd, hash),
+      changed: async (seen: number) => (await reviewFiles()).reviewChanges(cwd, seen),
+      diff: async (hash: string) => (await reviewFiles()).reviewDiff(cwd, hash),
+      pullRequest: async (hash: string) => (await reviewFiles()).reviewPullRequest(cwd, hash, await core.heldGitHub('first')),
+    },
+    files: async (file: string) => {
+      const entry = await (await repoFiles()).repoEntry(cwd, file);
+      if (entry === undefined) {
+        return;
+      }
+      const repo = await githubRepo(cwd);
+      return { repo: repo.split('/').at(-1), ...entry };
+    },
+    start: async (number: number) => {
+      await (await import('./claim.js')).claim(cwd, number, async () => core.gitHub());
+      return { number };
+    },
+    close: async (number: number, pullRequests: number[]) => {
+      await (await import('./close.js')).closeIssue(cwd, number, pullRequests, async () => core.gitHub());
+      return { number };
+    },
+    dispatch: async (kind: 'plain') => {
+      await dispatch(cwd, kind);
+      return { kind };
+    },
+    notices: listener => {
+      noticeListeners.add(listener);
+      return () => noticeListeners.delete(listener);
+    },
+    system: async () => {
+      const { github, repo } = await core.heldGitHub('first');
+      return (await import('./system-view.js')).systemView(cwd, github, repo);
+    },
+  };
+  // A second loop for the repository would unlink the running one's socket and act on GitHub beside it (#1635).
+  const serving = githubRepo(cwd).then(async repo => {
+    if (await loopAnswers(repo)) {
+      process.stderr.write(`tf: a loop for ${repo} already runs; this one exits\n`);
+      // biome-ignore lint/nursery/noProcessExit: nothing has started yet, and the running loop is the one to keep.
+      process.exit(1);
+    }
+    serveActiveSession(repo, reads);
+  }, onError);
+  setInterval(() => void logCalls('last hour', onError), HOUR).unref();
+  void serving.then(() => core.show());
+  // No Pi here to reload into, so the loop exits on new code and whoever started it starts it again: the mod does each refresh.
+  let exiting = false;
+  // Exiting mid-build would kill after_pull with the loop and leave a half-built dist to start on (#1174).
+  watchCode(async () => {
+    if (exiting || afterPullRunning()) {
+      return;
+    }
+    exiting = true;
+    process.stdout.write('tf: exiting: its code changed\n');
+    await logCalls('at exit', onError);
+    // biome-ignore lint/nursery/noProcessExit: the loop's timers never end, and exiting is how it restarts on new code.
+    process.exit(0);
+  });
+  void serving.then(() => core.start({ closed: { onNotice: printNotice, onBuilt: () => undefined }, onError }));
+};

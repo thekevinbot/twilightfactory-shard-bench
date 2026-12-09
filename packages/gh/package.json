@@ -1,0 +1,83 @@
+{
+  "name": "twilight-gh",
+  "version": "0.0.1",
+  "description": "The gh commands twilightfactory needs, as functions",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "wireit",
+    "typecheck": "wireit",
+    "test": "wireit"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.1",
+    "wireit": "^0.15.0"
+  },
+  "files": [
+    "dist/"
+  ],
+  "dependencies": {
+    "@octokit/auth-app": "^8.3.1",
+    "@octokit/auth-oauth-device": "^8.0.5",
+    "@octokit/plugin-retry": "^8.1.1",
+    "@octokit/plugin-throttling": "^11.0.5",
+    "@octokit/rest": "^22.0.1",
+    "@octokit/webhooks": "^14.2.0",
+    "bottleneck": "^2.19.5",
+    "lru-cache": "^11.5.3",
+    "p-queue": "^10.0.0"
+  },
+  "wireit": {
+    "build": {
+      "command": "tsc -p tsconfig.json",
+      "clean": false,
+      "files": [
+        "src/**/*.ts",
+        "!src/**/*.test.ts",
+        "tsconfig.json"
+      ],
+      "output": [
+        "dist/**"
+      ],
+      "packageLocks": [
+        "pnpm-lock.yaml"
+      ]
+    },
+    "typecheck": {
+      "command": "tsc -p tsconfig.json --noEmit && tsc -p tests/tsconfig.json --noEmit",
+      "files": [
+        "src/**/*.ts",
+        "tests/**/*.ts",
+        "../../tests/incidents.ts",
+        "tsconfig.json",
+        "tests/tsconfig.json"
+      ],
+      "output": [],
+      "packageLocks": [
+        "pnpm-lock.yaml"
+      ]
+    },
+    "test": {
+      "command": "vitest run",
+      "files": [
+        "src/**/*.ts",
+        "tests/**/*.ts"
+      ],
+      "output": [],
+      "packageLocks": [
+        "pnpm-lock.yaml"
+      ]
+    }
+  }
+}

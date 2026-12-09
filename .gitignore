@@ -1,0 +1,25 @@
+node_modules/
+dist/
+coverage/
+*.log
+.DS_Store
+pnpm-lock.yaml
+
+# Dolt database files (added by bd init)
+.dolt/
+*.db
+
+# Beads issue tracker (local only)
+.beads/
+tests/docker/recordings/
+# tests/docker/run.sh keeps compile caches here.
+/.cache/
+.wireit/
+test-results/
+# Per-checkout tf settings (#959).
+.twilightfactory/
+# Values of one machine, such as the review server host, over .twilightfactory.toml (#1401).
+.twilightfactory.local.toml
+# VitePress cache and build output (packages/docs).
+.vitepress/cache/
+.vitepress/dist/

@@ -1,0 +1,170 @@
+import { createHash } from 'node:crypto';
+import { type IncomingMessage, ServerResponse } from 'node:http';
+import { fileURLToPath } from 'node:url';
+import { createServer, type Plugin, type ProxyOptions, type ServerOptions } from 'vite';
+import { askLoop, loopUrl } from './active-session.js';
+import { loadConfig } from './config.js';
+import { githubRepo } from './github-repo.js';
+
+const MARK = 'x-tf-review';
+const FIRST_PORT = 41_000;
+const PORTS = 1000;
+
+// The port comes from the checkout, so every session of one checkout finds the server another started.
+export const reviewPort = (checkout: string) => FIRST_PORT + (createHash('sha256').update(checkout).digest().readUInt32BE(0) % PORTS);
+
+const serving = async (url: string) => {
+  const answer = await fetch(url, { signal: AbortSignal.timeout(2000) }).catch(() => undefined);
+  return answer?.headers.get(MARK) === '1';
+};
+
+// The URL names the configured host, so the page opens from another machine and the check below finds a server
+// bound to that host alone.
+const urlHost = (host: unknown) => {
+  if (typeof host !== 'string' || host === '') {
+    return 'localhost';
+  }
+  return host.includes(':') ? `[${host}]` : host;
+};
+
+const FILES_PAGE = /^\/files(?:\/|$)/;
+const SYSTEM_PAGE = /^\/system\/?$/;
+
+// Every `/files/<path>` is the one file browser page, which reads its path from the URL.
+const filesPage: Plugin = {
+  name: 'tf-files-page',
+  configureServer(server) {
+    server.middlewares.use((req: IncomingMessage, _res: ServerResponse, next: () => void) => {
+      const { pathname } = new URL(req.url ?? '/', 'http://tf');
+      if (FILES_PAGE.test(pathname)) {
+        req.url = '/files.html';
+      }
+      if (SYSTEM_PAGE.test(pathname)) {
+        req.url = '/system.html';
+      }
+      next();
+    });
+  },
+};
+
+// The URL tf prints carries the loop's key in its path, so it stays a base other paths join onto. A page load trades
+// it for a cookie the proxy passes on with every write; an /api call under it carries it as that cookie (#2148).
+// The redirect leaves the plain address in the bar, so the cookie outlives the browser's session for the page
+// reopened from it (#2223). 400 days is the longest a browser keeps one.
+const KEY_MAX_AGE = 400 * 24 * 60 * 60;
+const KEYED = /^\/k\/(?<key>[0-9a-f]+)(?<rest>\/.*)$/;
+
+const keyCookie = (port: number): Plugin => ({
+  name: 'tf-key-cookie',
+  configureServer(server) {
+    server.middlewares.use((req: IncomingMessage, res: ServerResponse, next: () => void) => {
+      const url = new URL(req.url ?? '/', 'http://tf');
+      const { key, rest } = KEYED.exec(url.pathname)?.groups ?? {};
+      if (key === undefined || rest === undefined) {
+        return next();
+      }
+      const cookie = `tf-review-${port}=${key}`;
+      if (rest.startsWith('/api/')) {
+        req.url = rest + url.search;
+        req.headers.cookie = req.headers.cookie ? `${req.headers.cookie}; ${cookie}` : cookie;
+        return next();
+      }
+      res.writeHead(302, { 'set-cookie': `${cookie}; Path=/; Max-Age=${KEY_MAX_AGE}; HttpOnly; SameSite=Strict`, location: rest + url.search });
+      res.end();
+    });
+  },
+});
+
+// Undefined when no loop answers: the site then has nothing to write to.
+const loopKey = async (repo: string | undefined) => {
+  const answer = repo === undefined ? undefined : await askLoop(repo, 'GET', '/key').catch(() => undefined);
+  return answer?.status === 200 ? (answer.body.key as string) : undefined;
+};
+
+const NO_LOOP = JSON.stringify({ error: "tf isn't running" });
+
+const noLoop = (res: ServerResponse) => res.writeHead(503, { 'content-type': 'application/json' }).end(NO_LOOP);
+
+// A checkout with no GitHub repo has no loop to proxy to.
+const noRepo: Plugin = {
+  name: 'tf-no-repo',
+  configureServer(server) {
+    server.middlewares.use('/api', (_req: IncomingMessage, res: ServerResponse) => noLoop(res));
+  },
+};
+
+// tf's loop answers /api on its port, with the handler its socket serves. With no loop there is nothing to read (#1474).
+const toLoop = (repo: string): ProxyOptions => ({
+  target: loopUrl(repo),
+  rewrite: pathname => pathname.replace(/^\/api/, ''),
+  configure: proxy => {
+    proxy.on('error', (_error, _req, res) => {
+      if (res instanceof ServerResponse && !res.headersSent) {
+        noLoop(res);
+      }
+    });
+  },
+});
+
+const RETRY_MS = 1000;
+
+// Only the loop watches the review files (#1474). Undefined when no loop answers. Over the socket, since fetch
+// would send a localhost URL through any HTTP proxy the environment names.
+const changed = async (repo: string, seen: number) => {
+  const answer = await askLoop(repo, 'GET', `/reviews/changed?seen=${seen}`).catch(() => undefined);
+  return answer?.status === 200 ? (answer.body.count as number) : undefined;
+};
+
+// Waits for the loop's first count before the server listens, so a change made once the URL prints reaches the page.
+const followReviews = async (repo: string, send: () => void) => {
+  const follow = (seen: number) => {
+    changed(repo, seen).then(
+      next => {
+        if (next === undefined) {
+          return setTimeout(() => follow(seen), RETRY_MS);
+        }
+        if (seen !== -1) {
+          send();
+        }
+        follow(next);
+      },
+      () => undefined,
+    );
+  };
+  follow((await changed(repo, -1)) ?? -1);
+};
+
+// Prints the review site's URL: at once when a server for this checkout already answers, else once it has
+// started one, which then runs until this process ends.
+export const reviewServer = async (checkout: string) => {
+  // A broken config shows in tf's status; the review still opens on the defaults.
+  const options: ServerOptions = (await loadConfig(checkout).catch(() => undefined))?.review?.server ?? {};
+  const port = options.port ?? reviewPort(checkout);
+  const url = `http://${urlHost(options.host)}:${port}/`;
+  const repo = await githubRepo(checkout).catch(() => undefined);
+  if (!(await serving(url))) {
+    const server = await createServer({
+      configFile: false,
+      root: fileURLToPath(new URL('../review-site', import.meta.url)),
+      tsconfig: 'tsconfig.json',
+      logLevel: 'silent',
+      clearScreen: false,
+      plugins: repo === undefined ? [filesPage, noRepo] : [keyCookie(port), filesPage],
+      server: {
+        proxy: repo === undefined ? {} : { '/api': toLoop(repo) },
+        // "localhost" can bind ::1 alone, while clients that resolve localhost to 127.0.0.1 get refused (#1216).
+        host: '127.0.0.1',
+        strictPort: true,
+        ...options,
+        port,
+        headers: { ...options.headers, [MARK]: '1' },
+      },
+    });
+    if (repo !== undefined) {
+      await followReviews(repo, () => server.ws.send({ type: 'custom', event: 'tf:reviews' }));
+    }
+    await server.listen();
+  }
+  const key = await loopKey(repo);
+  process.stdout.write(key === undefined ? `${url}\n` : `${url}k/${key}/\n`);
+};

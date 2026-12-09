@@ -1,0 +1,268 @@
+{
+  "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+  "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
+  "files": {
+    // Fixtures are recorded API responses; lint would rewrite the recordings. CI installs into .pnpm-store in the checkout.
+    // mod-types is Claude Code's generated declarations, copied as is. mod/vendor holds packages copied as published.
+    "includes": ["**", "!tests/fixtures", "!**/dist", "!.deps", "!.pnpm-store", "!packages/twilight-factory/mod-types", "!packages/twilight-factory/mod/vendor"]
+  },
+  // The pre-commit hook formats each staged file, so a file takes this format the first time it is touched (#1831).
+  // Line width and quotes follow the code already here, which keeps that first diff small.
+  "formatter": { "enabled": true, "indentStyle": "space", "indentWidth": 2, "lineWidth": 160 },
+  "javascript": { "formatter": { "quoteStyle": "single", "arrowParentheses": "asNeeded" } },
+  "assist": { "enabled": false },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "all",
+      "nursery": "error",
+      "a11y": "error",
+      "complexity": "error",
+      "correctness": "error",
+      "performance": "error",
+      "security": "error",
+      "style": "error",
+      "suspicious": "error"
+    }
+  },
+  "overrides": [
+    {
+      // Biome's CSS format puts each declaration on its own line, so a stylesheet's length tracks its rules, not its complexity.
+      "includes": ["**/*.css"],
+      "linter": { "rules": { "style": { "noExcessiveLinesPerFile": "off" } } }
+    },
+    {
+      // Biome's markdown formatter breaks YAML frontmatter; an agent file with a blank line after `---` is dropped by Claude Code (#1882).
+      "includes": ["packages/docs/internals/*.md", "packages/twilight-factory/mod/**/*.md"],
+      "formatter": { "enabled": false }
+    },
+    {
+      "includes": ["**"],
+      "linter": {
+        "rules": {
+          "complexity": {
+            // Splitting long functions is a refactor, not a lint fix.
+            "noExcessiveLinesPerFunction": "off",
+            // `void promise` marks a deliberately unawaited call.
+            "noVoid": "off",
+            // Positional params match the call sites across packages; objects for all of them is a refactor.
+            "useMaxParams": "off"
+          },
+          "correctness": {
+            // Node CLI: these rules target browser bundles.
+            "noNodejsModules": "off",
+            "noProcessGlobal": "off",
+            // tsc reports unresolved imports; this one fails until every package is installed.
+            "noUnresolvedImports": "off",
+            // tsc (NodeNext) already requires extensions; this rule misreads `.js`, `.json` and `.mjs` specifiers.
+            "useImportExtensions": "off",
+            // Qwik-only rule; misreads plain closures.
+            "useQwikValidLexicalScope": "off",
+            // React-only rule; misreads an implementor's upper-case state keys as components.
+            "noComponentHookFactories": "off"
+          },
+          "performance": {
+            // Sequential awaits are intentional (API calls in order, polling).
+            "noAwaitInLoops": "off",
+            // Bundle-size rules; nothing here is bundled.
+            "noBarrelFile": "off",
+            "noNamespaceImport": "off",
+            "noReExportAll": "off",
+            // V8 caches regex literals; hoisting moves the pattern away from its use.
+            "useTopLevelRegex": "off"
+          },
+          "style": {
+            // Timeouts, ports and status codes read better inline than as named constants.
+            "noMagicNumbers": "off",
+            // Removing `!` needs a runtime check, which changes behavior.
+            "noNonNullAssertion": "off",
+            // The CLI is configured through env vars by design.
+            "noProcessEnv": "off",
+            // Ternaries are the codebase's way to pick a value in an expression.
+            "noTernary": "off",
+            // Early `continue` guards read better than nesting the loop body.
+            "noContinue": "off",
+            // Files read top-down from the exported API; reordering is churn.
+            "useExportsLast": "off",
+            // Spec files use `test` throughout; renaming 140 calls is churn across concurrent branches.
+            "useConsistentTestIt": "off",
+            // GitHub API fields are snake_case; we don't own those names.
+            "useNamingConvention": "off",
+            // The `u` flag changes how `.` and classes match astral characters.
+            "useUnicodeRegex": "off"
+          },
+          "suspicious": {
+            // Dropping `async` turns a rejected promise into a sync throw.
+            "useAwait": "off"
+          },
+          "nursery": {
+            // Splitting long functions is a refactor, not a lint fix.
+            "noExcessiveStatementsPerFunction": "off",
+            // Flags state written after an await in tf's refresh loop; reordering it changes behavior.
+            "useAtomicUpdates": "off",
+            // typebox's Type.Object() and similar factories are capitalized by design.
+            "useCapitalizedConstructors": "off",
+            // Renaming exported functions (openRedIssue, ...) ripples across packages.
+            "useConsistentBooleanName": "off",
+            // Spec titles are sentences ("It shows help") and `-t` filters match on them.
+            "useLowercaseTestTitle": "off",
+            // `if (str)` also skips "", unlike `!== undefined`; rewriting changes behavior.
+            "useStrictBooleanExpressions": "off",
+            // null is part of the state machine's input types ("no run yet").
+            "noNull": "off",
+            // Sync fs in the CLI and tests is deliberate; going async changes ordering.
+            "noSyncMethods": "off",
+            // Fixing needs runtime validation of parsed JSON, which changes behavior.
+            "noUnsafeTypeAssertion": "off",
+            // tsc infers these; annotating ~280 sites is churn without a check gained.
+            "useExplicitReturnType": "off",
+            "useExplicitType": "off",
+            // Private packages, never published.
+            "usePackageJsonCpu": "off",
+            "usePackageJsonEngines": "off"
+          }
+        }
+      }
+    },
+    {
+      // Biome's CSS format puts one declaration per line, so a stylesheet's first format can push it past the file limit.
+      "includes": ["**/*.css"],
+      "linter": { "rules": { "style": { "noExcessiveLinesPerFile": "off" } } }
+    },
+    {
+      // Helpers are assigned to globalThis in tests/setup.ts and typed with `declare global`.
+      "includes": ["tests/**"],
+      "javascript": {
+        "globals": [
+          "cli",
+          "gitRepo",
+          "proxyEnv",
+          "proxySession",
+          "startTf",
+          "waitForStatus",
+          "requestLog",
+          "proxyRequests",
+          "startLoop",
+          "loopLog",
+          "githubChanged",
+          "runtimeDir"
+        ]
+      }
+    },
+    {
+      // Specs assert through curtaincall's expect, imported as expectTerminal, which the rule can't see.
+      "includes": ["tests/specs/**"],
+      "linter": { "rules": { "suspicious": { "useExpect": "off" } } }
+    },
+    {
+      // `declare global` repeats the helper names, which these rules read as redeclarations.
+      "includes": ["tests/setup.ts"],
+      "linter": {
+        "rules": {
+          "correctness": { "noInvalidUseBeforeDeclaration": "off", "noUnusedVariables": "off" },
+          "style": { "useVarsOnTop": "off" },
+          "suspicious": { "noRedeclare": "off" }
+        }
+      }
+    },
+    {
+      // Scripts whose output is the console, and that exit with a code.
+      "includes": [".github/scripts/**", "tests/**/*.mjs"],
+      "linter": { "rules": { "suspicious": { "noConsole": "off" }, "nursery": { "noProcessExit": "off" } } }
+    },
+    {
+      // Agents can't edit Claude Code's hooks, so these style rules wait for Kevin to fix them by hand (#1515).
+      "includes": [".claude/**/*.mjs"],
+      "linter": { "rules": { "style": { "useNamedCaptureGroup": "off" }, "nursery": { "noNegatedArrayPredicate": "off" } } }
+    },
+    {
+      // One declaration per line puts the review site's stylesheet past the line cap; it is split by page, not size.
+      "includes": ["packages/twilight-factory/review-site/*.css"],
+      "linter": { "rules": { "style": { "noExcessiveLinesPerFile": "off" } } }
+    },
+    {
+      // A Claude Code mod: `claude-code` is the engine's own module, and its JSX is not React's or Solid's.
+      "includes": ["packages/twilight-factory/mod/**"],
+      "linter": {
+        "rules": {
+          "correctness": { "noUndeclaredDependencies": "off", "useJsxKeyInIterable": "off" },
+          // A handler that closes over `$` is how the engine's elements take a press; nothing rerenders on a new function.
+          "performance": { "noJsxPropsBind": "off", "useSolidForComponent": "off" },
+          // The engine follows `$` past an import only into a function declaration, so a module's helpers that take `$` must be ones.
+          "nursery": { "useConsistentFunctionStyle": "off" }
+        }
+      }
+    },
+    {
+      // Every GitHub call goes through packages/gh, so one place paces, caches and counts them (#1379).
+      "includes": ["**", "!packages/gh/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": { "patterns": [{ "group": ["@octokit/*"], "message": "Call GitHub through a named function in packages/gh (#1379)." }] }
+            }
+          }
+        }
+      }
+    },
+    {
+      // Only tf's loop opens dirsql, so a checkout has one instance (#1474). Other processes ask the loop's API.
+      // Biome replaces a rule's options per override, so the @octokit pattern above repeats here.
+      "includes": [
+        "packages/**",
+        "!packages/gh/**",
+        "!packages/twilight-factory/src/dirsql.ts",
+        "!packages/twilight-factory/src/settings.ts",
+        "!packages/twilight-factory/src/scheduled-agents.ts",
+        "!packages/twilight-factory/src/agent-table.ts",
+        "!packages/twilight-factory/src/review-files.ts",
+        "!packages/twilight-factory/src/pi-database.ts",
+        "!packages/twilight-factory/src/transcripts.ts"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "dirsql": "Only tf's loop opens dirsql; ask the loop's API (#1474).",
+                  "./dirsql.js": "Only tf's loop opens dirsql; ask the loop's API (#1474)."
+                },
+                "patterns": [{ "group": ["@octokit/*"], "message": "Call GitHub through a named function in packages/gh (#1379)." }]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      // The same for tf's own code, by call.
+      "includes": ["packages/**", "!packages/gh/**", "!**/tests/**", "!**/*.test.ts"],
+      "plugins": ["./lint/github-calls.grit", "./lint/gh-cli.grit"]
+    },
+    {
+      // Main landed these over the line limit, which blocks every merge of main through the hook; splitting them is its own change.
+      "includes": [
+        "packages/twilight-factory/review-site/style.css",
+        "packages/twilight-factory/src/train.ts",
+        "packages/twilight-factory/src/active-session.ts"
+      ],
+      "linter": { "rules": { "style": { "noExcessiveLinesPerFile": "off" } } }
+    },
+    {
+      // Pi loads extensions, vitest loads configs and reporters, and VitePress loads its config, through a default export.
+      "includes": [
+        "packages/twilight-factory/src/extension.ts",
+        "packages/twilight-factory/src/agent-tools.ts",
+        "**/vitest.config.ts",
+        "tests/progress-reporter.ts",
+        "tests/duration-sequencer.ts",
+        "packages/docs/.vitepress/config.ts"
+      ],
+      "linter": { "rules": { "style": { "noDefaultExport": "off" } } }
+    }
+  ]
+}
