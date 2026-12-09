@@ -1,0 +1,93 @@
+name: PR tests
+# Runs only the specs a branch's diff against main touches. tests.yml stays the full run on main.
+run-name: PR tests (${{ github.ref_name }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      args:
+        # `tf test` sets it (#1650): a JSON array of vitest args. Then only the named job runs.
+        description: vitest args as a JSON array; empty runs the specs the diff touches
+        required: false
+        default: ""
+
+concurrency:
+  group: pr-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    if: github.ref != 'refs/heads/main' && inputs.args == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      mode: ${{ steps.select.outputs.mode }}
+      repeat: ${{ steps.select.outputs.repeat }}
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Select specs
+        id: select
+        run: node .github/scripts/pr-tests.mjs
+
+  tests:
+    name: tests (${{ matrix.name }})
+    needs: select
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-tests
+      - name: Tests (${{ matrix.name }})
+        if: needs.select.outputs.mode != 'none'
+        # Each shard stays under this cap; when one outgrows it, add shards in pr-tests.mjs.
+        timeout-minutes: 5
+        env:
+          ARGS: ${{ matrix.args }}
+          # budget runs tests/budget alone (see tests/vitest.config.ts); empty for every other job.
+          SUITE: ${{ matrix.suite }}
+        run: tests/docker/run.sh replay $ARGS
+
+  named:
+    name: named specs
+    if: github.ref != 'refs/heads/main' && inputs.args != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-tests
+      - name: Tests
+        timeout-minutes: 10
+        env:
+          ARGS: ${{ inputs.args }}
+        # An array, so a test name with spaces stays one arg.
+        run: |
+          readarray -t args < <(node -e 'for (const arg of JSON.parse(process.env.ARGS)) console.log(arg)')
+          tests/docker/run.sh replay "${args[@]}"
+
+  repeat:
+    name: repeat added or changed specs
+    needs: select
+    if: needs.select.outputs.repeat != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/setup-tests
+      - name: Repeat added or changed specs
+        # A timing flake in a new spec should fail here, not on main. Three runs of the slowest spec (52s alone) take about 150s; five took 250s.
+        timeout-minutes: 5
+        env:
+          SPECS: ${{ needs.select.outputs.repeat }}
+        run: tests/docker/run.sh replay --repeats 2 $SPECS
